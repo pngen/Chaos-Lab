@@ -14,7 +14,7 @@ allocations, reservations, accelerator execution, host/device transfers,
 generations, epochs, boots, retries, recovery, shutdown, restart, resource
 exhaustion, corrupted state, and partial operations.
 
-Chaos Lab does not own production failure policy. The Failure Fabric defines what
+Chaos Lab does not own production failure policy. The [Failure Fabric](https://github.com/pngen/Failure-Fabric) defines what
 failures mean and how recovery authority should be interpreted. Chaos Lab creates
 failures and proves whether a target runtime behaves correctly under them.
 
