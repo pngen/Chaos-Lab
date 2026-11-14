@@ -114,7 +114,8 @@ AssertionResult evaluate_assertion(const AssertionSpec& spec, const RunFacts& fa
     case AssertionKind::ASSERT_ACCOUNTING_ZERO:
       r.expected = "accounting==0";
       obs = "accounting=" + std::to_string(facts.accounting);
-      pass = facts.accounting_zero;
+      // The flag alone defaults to passing: the reported value must be zero.
+      pass = facts.accounting_zero && facts.accounting == 0;
       break;
     case AssertionKind::ASSERT_DIGEST_EQUAL: {
       r.expected = facts.digest_expected;
@@ -144,9 +145,11 @@ AssertionResult evaluate_assertion(const AssertionSpec& spec, const RunFacts& fa
       pass = facts.process_alive;
       break;
     case AssertionKind::ASSERT_RESOURCE_BASELINE:
-      r.expected = "resource_after==baseline";
+      r.expected = "resource_after<=baseline";
       obs = "after=" + std::to_string(facts.resource_after) + " baseline=" + std::to_string(facts.resource_baseline);
-      pass = facts.resource_baseline_ok;
+      // The flag alone defaults to passing: the reported counts must also be
+      // back at (or below) the baseline, the ResourceBaselineTracker rule.
+      pass = facts.resource_baseline_ok && facts.resource_after <= facts.resource_baseline;
       break;
     case AssertionKind::Last:
       pass = false;

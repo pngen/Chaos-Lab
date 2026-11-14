@@ -168,8 +168,18 @@ std::vector<InjectionId> FaultScheduler::observe_event(std::string_view event) {
 }
 
 std::vector<InjectionId> FaultScheduler::observe_state(TargetId target, std::string_view state) {
-  (void)target;
-  return try_fire(TriggerKind::STATE_TRANSITION, state, 1);
+  // A state-transition injection fires on its own target's transition (or on
+  // any target's when it was scheduled without one), not whenever some other
+  // target reaches the same state.
+  std::vector<InjectionId> fired;
+  for (auto& si : schedule_) {
+    if (si.fired || si.trigger != TriggerKind::STATE_TRANSITION) continue;
+    if (!si.trigger_name.empty() && si.trigger_name != state) continue;
+    if (si.target.value() != 0 && si.target != target) continue;
+    si.fired = true;
+    fired.push_back(si.id);
+  }
+  return fired;
 }
 
 std::vector<InjectionId> FaultScheduler::observe_message(std::string_view message) {

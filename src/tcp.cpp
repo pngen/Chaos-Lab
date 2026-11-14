@@ -9,6 +9,7 @@
 #include <winsock2.h>
 #include <ws2tcpip.h>
 #else
+#include <cerrno>
 #include <netdb.h>
 #include <sys/socket.h>
 #include <sys/types.h>
@@ -154,18 +155,32 @@ Status tcp_send_all(int fd, const void* data, std::size_t len, std::size_t& sent
   return Status::ok();
 }
 
+namespace {
+thread_local bool t_recv_timed_out = false;
+} // namespace
+
 Status tcp_recv_some(int fd, void* buf, std::size_t cap, std::size_t& received) {
   received = 0;
+  t_recv_timed_out = false;
 #ifdef _WIN32
   int n = recv(static_cast<SOCKET>(fd), static_cast<char*>(buf), static_cast<int>(cap), 0);
 #else
   ssize_t n = recv(fd, buf, cap, 0);
 #endif
   if (n == 0) return Status::ok(); // peer closed
-  if (n < 0) return Status::error(StatusCode::io_error, "recv()");
+  if (n < 0) {
+#ifdef _WIN32
+    t_recv_timed_out = WSAGetLastError() == WSAETIMEDOUT;
+#else
+    t_recv_timed_out = errno == EAGAIN || errno == EWOULDBLOCK;
+#endif
+    return Status::error(StatusCode::io_error, "recv()");
+  }
   received = static_cast<std::size_t>(n);
   return Status::ok();
 }
+
+bool tcp_last_recv_timed_out() noexcept { return t_recv_timed_out; }
 
 Status tcp_set_recv_timeout(int fd, int timeout_ms) {
 #ifdef _WIN32

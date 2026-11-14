@@ -3,8 +3,22 @@
 #include "chaoslab/text.h"
 
 #include <algorithm>
+#include <cwctype>
+#include <filesystem>
 
 namespace chaoslab {
+
+namespace {
+// A path component as compared for containment (Windows paths are not case
+// sensitive).
+std::filesystem::path::string_type component_key(const std::filesystem::path& p) {
+  std::filesystem::path::string_type s = p.native();
+#ifdef _WIN32
+  for (auto& ch : s) ch = static_cast<wchar_t>(std::towlower(ch));
+#endif
+  return s;
+}
+} // namespace
 
 Status SafetyEnvelope::allow_executable(const std::string& path) const {
   if (env_.allowed_executables.empty()) return Status::ok();
@@ -24,7 +38,21 @@ Status SafetyEnvelope::allow_target(TargetId id) const {
 
 Status SafetyEnvelope::allow_path(const std::string& path) const {
   if (env_.allowed_temp_root.empty()) return Status::ok();
-  if (starts_with(path, env_.allowed_temp_root)) return Status::ok();
+  // Compare the normalized absolute paths component by component: a string
+  // prefix also admitted sibling directories ("<root>-x") and paths leaving
+  // the root through "..".
+  namespace fs = std::filesystem;
+  std::error_code root_ec, path_ec;
+  const fs::path root = fs::absolute(fs::path(env_.allowed_temp_root), root_ec).lexically_normal();
+  const fs::path cand = fs::absolute(fs::path(path), path_ec).lexically_normal();
+  bool inside = !root_ec && !path_ec;
+  auto c = cand.begin();
+  for (auto r = root.begin(); inside && r != root.end(); ++r) {
+    if (r->empty()) continue;  // trailing separator of the root
+    if (c == cand.end() || component_key(*r) != component_key(*c)) inside = false;
+    else ++c;
+  }
+  if (inside) return Status::ok();
   return Status::error(StatusCode::permission_denied,
                        "path outside allowed temp root: " + path);
 }

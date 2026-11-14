@@ -16,6 +16,7 @@ set(CHAOS_UNIT_TESTS
   test_resource
   test_replay
   test_digest
+  test_regression
 )
 
 foreach(t ${CHAOS_UNIT_TESTS})
@@ -40,4 +41,22 @@ if(CHAOSLAB_BUILD_CLI AND CHAOSLAB_BUILD_TARGETS)
   set_tests_properties(test_multiprocess PROPERTIES
     ENVIRONMENT "CHAOSLAB_BIN=$<TARGET_FILE:chaos_cli>"
     WORKING_DIRECTORY $<TARGET_FILE_DIR:chaos_cli>)
+
+  # Regression checks that run chaos.exe campaigns as OS processes.
+  add_executable(test_campaigns test_campaigns.cpp)
+  target_link_libraries(test_campaigns PRIVATE chaoslab chaoslab_os)
+  add_test(NAME test_campaigns COMMAND test_campaigns)
+  set_tests_properties(test_campaigns PROPERTIES
+    ENVIRONMENT "CHAOSLAB_BIN=$<TARGET_FILE:chaos_cli>"
+    WORKING_DIRECTORY $<TARGET_FILE_DIR:chaos_cli>)
+endif()
+
+# Regression checks against the target coordinator process.
+if(CHAOSLAB_BUILD_TARGETS)
+  add_executable(test_targets test_targets.cpp)
+  target_link_libraries(test_targets PRIVATE chaoslab chaoslab_os)
+  add_test(NAME test_targets COMMAND test_targets)
+  set_tests_properties(test_targets PROPERTIES
+    ENVIRONMENT "CHAOSLAB_TARGET_COORDINATOR=$<TARGET_FILE:target_coordinator>"
+    WORKING_DIRECTORY $<TARGET_FILE_DIR:target_coordinator>)
 endif()

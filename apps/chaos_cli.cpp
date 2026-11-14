@@ -137,7 +137,9 @@ std::string get_state(int fd) {
 }
 
 void force_kill(Process& p) {
-  if (p.valid()) { p.terminate(false); p.wait(2000); if (p.alive()) p.terminate(false); }
+  // TerminateProcess only starts the termination: wait until the process is
+  // gone, so its sockets (and listening port) are released before going on.
+  if (p.valid()) { p.terminate(false); p.wait(INFINITE); }
 }
 
 // --------------------------------------------------------------------------
@@ -166,7 +168,11 @@ int run_multiprocess(bool use_cuda, const std::string& evidence_dir, int repetit
 
     // 2. launch worker A and B
     Process workerA, workerB;
-    Status a = Process::launch("target_worker", {"--coord", "127.0.0.1:" + std::to_string(listen_port), "--name", "A", "--id", "1", "--boot", (use_cuda ? "100" : "100"), "--cuda"}, "", {}, workerA);
+    // Worker A keeps the work it is dispatched in flight (--hold) until it is
+    // killed below. Without that, its completion committed before the kill
+    // whenever the work was quick (always without GPU work), and the proof's
+    // "current authority" completion was then rejected as a conflict.
+    Status a = Process::launch("target_worker", {"--coord", "127.0.0.1:" + std::to_string(listen_port), "--name", "A", "--id", "1", "--boot", "100", "--hold", (use_cuda ? "--cuda" : "")}, "", {}, workerA);
     Status b = Process::launch("target_worker", {"--coord", "127.0.0.1:" + std::to_string(listen_port), "--name", "B", "--id", "2", "--boot", "200"}, "", {}, workerB);
     if (a.failed() || b.failed()) { printf("ERR|launch_workers\n"); force_kill(coord); force_kill(workerA); force_kill(workerB); ++cleaned; continue; }
     launched += 2;
@@ -256,7 +262,7 @@ int run_multiprocess(bool use_cuda, const std::string& evidence_dir, int repetit
     tcp_close(ctl);
     force_kill(coord); ++cleaned;
 
-    bool no_leak = true; // all owned processes killed (verified by Process handles)
+    bool no_leak = !coord.alive() && !workerA.alive() && !workerA2.alive() && !workerB.alive();
     bool run_pass = io_ok && fresh_ok && pass && no_leak;
     if (run_pass) ++total_passed;
     ev.record(EvidenceKind::FINAL_RESULT, "complete", {{"phase", run_pass ? "complete" : "failed"}}, {});
@@ -815,6 +821,7 @@ int cmd_cuda_restart(int count) {
               (unsigned long long)before.free_memory_bytes, (unsigned long long)after.free_memory_bytes);
   return (pass == count && no_growth) ? 0 : 1;
 #else
+  (void)count;  // unused without CUDA (C4100 under /W4 /WX)
   std::printf("cuda_restart not_available\n");
   return 1;
 #endif
@@ -885,7 +892,10 @@ bool transport_case(TransportFaultKind kind, const char* name, int& metric) {
   FaultyTransport proxy;
   proxy.start(0, "127.0.0.1", sp);
   TransportFault f; f.kind = kind; f.direction = Direction::C2S; f.at_sequence = 1;
-  if (kind == TransportFaultKind::TF_CORRUPT || kind == TransportFaultKind::TF_TRUNCATE) f.offset = 4;
+  // Corrupt the first payload byte (the proxy never corrupts frame headers);
+  // a truncation inside the header cuts the whole payload.
+  if (kind == TransportFaultKind::TF_CORRUPT) f.offset = static_cast<int>(Frame::HEADER);
+  if (kind == TransportFaultKind::TF_TRUNCATE) f.offset = 4;
   proxy.enqueue_fault(f);
   int cfd = -1;
   if (tcp_connect("127.0.0.1", proxy.listen_port(), cfd).failed()) { proxy.stop(); stop.store(true); if (server.joinable()) server.join(); tcp_close(srv); return false; }
@@ -985,8 +995,9 @@ int cmd_race(const std::string& name) {
   std::size_t sr_commits = 0; std::size_t p = 0;
   while ((p = out.find(sr_marker, p)) != std::string::npos) { ++sr_commits; p += sr_marker.size(); }
   bool no_double_commit = no_double && (sr_commits <= 1);
-  force_kill(w2); force_kill(coord); if (ctl >= 0) tcp_close(ctl);
-  bool no_leak = !w2.alive() && !coord.alive();
+  // The first worker is still running in the epoch-roll and failover races.
+  force_kill(w); force_kill(w2); force_kill(coord); if (ctl >= 0) tcp_close(ctl);
+  bool no_leak = !w.alive() && !w2.alive() && !coord.alive();
   bool pass = fresh_ok && stale_rejected && no_double_commit && no_leak;
   std::printf("race_%s accepted=%d fresh=%d stale_rej=%d no_double=%d leak=%d\n", name.c_str(),
               accepted_seen ? 1 : 0, fresh_ok ? 1 : 0, stale_rejected ? 1 : 0, no_double_commit ? 1 : 0, no_leak ? 0 : 1);
@@ -995,7 +1006,10 @@ int cmd_race(const std::string& name) {
 
 int cmd_persistence_recovery() {
   std::uint16_t port = 0; proto::pick_ephemeral_port(port);
-  std::string state_file = "chaos_recovery.state";
+  // Owned by this run: concurrent runs in one directory must not share it.
+  std::string state_file = "chaos_recovery_" + std::to_string(GetCurrentProcessId()) + ".state";
+  std::remove(state_file.c_str());  // never recover from an earlier run
+  std::remove((state_file + ".tmp").c_str());
   Process coord, w, coord2;
   std::string out;
   if (Process::launch("target_coordinator", {"--port", std::to_string(port), "--state-file", state_file}, "", {}, coord).failed()) return 1;
@@ -1008,17 +1022,27 @@ int cmd_persistence_recovery() {
   force_kill(coord);
   if (Process::launch("target_coordinator", {"--port", std::to_string(port), "--state-file", state_file}, "", {}, coord2).failed()) { force_kill(w); return 1; }
   std::string out2; std::uint16_t lp2 = coord_port_from(coord2, out2);
-  bool reloaded = (lp2 != 0);
-  bool monotonic = true;
+  // The first worker is replaced; relaunching into its Process would only
+  // drop the handle and leave it running.
+  force_kill(w);
   if (Process::launch("target_worker", {"--coord", "127.0.0.1:" + std::to_string(lp2), "--name", "W", "--id", "1", "--boot", "401"}, "", {}, w).failed()) { force_kill(coord2); return 1; }
   wait_stdout(coord2, out2, "boot=401");
   int ctl2 = -1; if (tcp_connect("127.0.0.1", lp2, ctl2).failed()) { force_kill(coord2); force_kill(w); return 1; }
+  // The reloaded coordinator must continue from the persisted authority: a
+  // newer epoch, and attempt/generation/dispatch beyond the pre-crash ones.
+  std::string st2 = get_state(ctl2);
+  std::size_t ep2 = st2.find("epoch=");
+  std::uint64_t epoch2 = ep2 == std::string::npos ? 0 : std::strtoull(st2.c_str() + ep2 + 6, nullptr, 10);
+  bool reloaded = (lp2 != 0) && epoch2 > sr.epoch;
   SubmitResult fr = submit(coord2, out2, ctl2, 1, "recovered");
+  bool monotonic = fr.ok && fr.epoch > sr.epoch && fr.attempt > sr.attempt && fr.gen > sr.gen &&
+                   fr.dispatch > sr.dispatch;
   bool fresh_ok = fr.ok && wait_stdout(coord2, out2, "attempt=" + std::to_string(fr.attempt) + ";gen=" + std::to_string(fr.gen));
   auto old = send_complete(ctl2, sr.epoch, sr.attempt, sr.gen, sr.dispatch, 1, 400, "persist");
   bool stale_rej = !old.accepted;
   force_kill(w); force_kill(coord2); if (ctl >= 0) tcp_close(ctl); if (ctl2 >= 0) tcp_close(ctl2);
   std::remove(state_file.c_str());
+  std::remove((state_file + ".tmp").c_str());
   bool pass = committed && reloaded && monotonic && fresh_ok && stale_rej;
   std::printf("persistence_recovery committed=%d reloaded=%d monotonic=%d fresh=%d stale_rej=%d\n",
               committed ? 1 : 0, reloaded ? 1 : 0, monotonic ? 1 : 0, fresh_ok ? 1 : 0, stale_rej ? 1 : 0);
@@ -1173,7 +1197,7 @@ int main(int argc, char** argv) {
     return rc;
   }
   if (cmd == "reduce") {
-    std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : default_seed();
+    std::uint64_t seed = argc > 2 ? std::stoull(argv[2], nullptr, 0) : default_seed();  // 0x.. = hex
     int rc = cmd_reduce(seed);
     tcp_shutdown();
     return rc;
@@ -1193,7 +1217,7 @@ int main(int argc, char** argv) {
   if (cmd == "transport") { int rc = cmd_transport_coverage(); tcp_shutdown(); return rc; }
   if (cmd == "race") { std::string name = argc > 2 ? argv[2] : "complete-vs-death"; int rc = cmd_race(name); tcp_shutdown(); return rc; }
   if (cmd == "persistence-recovery") { int rc = cmd_persistence_recovery(); tcp_shutdown(); return rc; }
-  if (cmd == "fuzz") { std::uint64_t seed = argc > 2 ? std::stoull(argv[2]) : default_seed(); int rc = cmd_fuzz(seed); tcp_shutdown(); return rc; }
+  if (cmd == "fuzz") { std::uint64_t seed = argc > 2 ? std::stoull(argv[2], nullptr, 0) : default_seed(); int rc = cmd_fuzz(seed); tcp_shutdown(); return rc; }
   if (cmd == "compare-runs") { int rc = cmd_compare_runs(); tcp_shutdown(); return rc; }
   if (cmd == "evidence") {
     std::string dir = argc > 2 ? argv[2] : "evidence/run_0";

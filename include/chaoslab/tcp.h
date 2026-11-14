@@ -41,6 +41,10 @@ Status tcp_send_all(int fd, const void* data, std::size_t len, std::size_t& sent
 /// Receive exactly n bytes; returns received bytes (0 = peer closed).
 Status tcp_recv_some(int fd, void* buf, std::size_t cap, std::size_t& received);
 
+/// Whether the last tcp_recv_some() failure on this thread was the receive
+/// timeout expiring (no data yet) rather than a connection error.
+bool tcp_last_recv_timed_out() noexcept;
+
 /// Set receive timeout in ms.
 Status tcp_set_recv_timeout(int fd, int timeout_ms);
 

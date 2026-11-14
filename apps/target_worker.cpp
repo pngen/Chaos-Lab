@@ -23,6 +23,7 @@ std::uint64_t g_id = 1;
 std::uint64_t g_boot = 1;
 bool g_cuda = false;
 bool g_smoke = false;
+bool g_hold = false;  // keep dispatched work in flight until killed
 
 std::string do_work(const std::string& work) {
   // Deterministic result: hashes the work payload plus the worker's boot id so
@@ -71,6 +72,11 @@ void handle_dispatch(const std::string& payload, int fd) {
     work += ":gpu";
   }
 #endif
+  if (g_hold) {
+    // The work stays in flight: the controller kills this process before it
+    // can complete.
+    for (;;) std::this_thread::sleep_for(std::chrono::seconds(1));
+  }
   std::string result = do_work(work);
   std::string complete = epoch + "|" + attempt + "|" + gen + "|" + dispatch + "|" +
                          std::to_string(g_id) + "|" + std::to_string(g_boot) + "|" + result;
@@ -93,6 +99,7 @@ int main(int argc, char** argv) {
     else if (a == "--boot" && i + 1 < argc) g_boot = std::stoull(argv[++i]);
     else if (a == "--cuda") g_cuda = true;
     else if (a == "--smoke") g_smoke = true;
+    else if (a == "--hold") g_hold = true;
   }
   if (g_smoke) {
     if (tcp_init().failed()) { printf("ERR|tcp_init\n"); return 2; }

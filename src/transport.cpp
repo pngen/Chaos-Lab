@@ -100,48 +100,70 @@ void FaultyTransport::stop() noexcept {
   (void)was;
 }
 
-void FaultyTransport::enqueue_fault(TransportFault f) { faults_.push_back(std::move(f)); }
-
-namespace {
-
-Status read_exact(int fd, std::uint8_t* buf, std::size_t n, bool& closed) {
-  std::size_t got = 0;
-  while (got < n) {
-    std::size_t recvd = 0;
-    Status s = tcp_recv_some(fd, buf + got, n - got, recvd);
-    if (s.failed()) return s;
-    if (recvd == 0) { closed = true; return Status::ok(); }
-    got += recvd;
-  }
-  return Status::ok();
+void FaultyTransport::enqueue_fault(TransportFault f) {
+  std::lock_guard<std::mutex> lk(faults_mu_);
+  faults_.push_back(std::move(f));
 }
 
-bool forward_frames(int in_fd, int out_fd, Direction dir,
-                    const std::vector<TransportFault>& local_faults,
-                    TransportStats& stats,
-                    std::atomic<bool>& aborted) {
+TransportStats FaultyTransport::stats() const noexcept {
+  TransportStats s;
+  s.frames_forwarded = stats_.frames_forwarded.load();
+  s.faults_applied = stats_.faults_applied.load();
+  s.dropped = stats_.dropped.load();
+  s.truncated = stats_.truncated.load();
+  s.corrupted = stats_.corrupted.load();
+  s.duplicated = stats_.duplicated.load();
+  s.delayed = stats_.delayed.load();
+  s.reordered = stats_.reordered.load();
+  return s;
+}
+
+// Reads exactly n bytes. A receive timeout only means the connection is idle,
+// so reading goes on; it ends when the peer closes, on an error, when the
+// other direction aborted the connection, or when the proxy is stopping.
+bool FaultyTransport::read_exact(int fd, std::uint8_t* buf, std::size_t n,
+                                 const std::atomic<bool>& aborted) const {
+  std::size_t got = 0;
+  while (got < n) {
+    if (aborted.load() || !running_.load()) return false;
+    std::size_t recvd = 0;
+    if (tcp_recv_some(fd, buf + got, n - got, recvd).failed()) {
+      if (tcp_last_recv_timed_out()) continue;
+      return false;
+    }
+    if (recvd == 0) return false;  // peer closed
+    got += recvd;
+  }
+  return true;
+}
+
+void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
+                                     const std::vector<TransportFault>& local_faults,
+                                     std::atomic<bool>& aborted) {
+  // The receive timeout bounds how long a stop() or the other direction's
+  // close goes unnoticed; it does not end an idle connection.
   tcp_set_recv_timeout(in_fd, 50);
   std::uint64_t seq = 0;
-  std::vector<std::uint8_t> pending;
+  std::vector<std::uint8_t> pending;  // a frame held back by TF_REORDER
   std::uint8_t header[Frame::HEADER];
 
+  auto forward = [&](const std::vector<std::uint8_t>& data, int count) {
+    for (int i = 0; i < count; ++i) {
+      ++stats_.frames_forwarded;  // counted before the peer can see the frame
+      std::size_t sent = 0;
+      tcp_send_all(out_fd, data.data(), data.size(), sent);
+    }
+  };
+
   while (true) {
-    if (aborted.load()) return true;
-    bool closed = false;
-    Status s = read_exact(in_fd, header, Frame::HEADER, closed);
-    if (s.failed()) { aborted.store(true); return true; }
-    if (closed) { aborted.store(true); return true; }
+    if (!read_exact(in_fd, header, Frame::HEADER, aborted)) break;
 
     std::uint32_t mtype = 0;
     std::uint32_t payload_len = 0;
-    if (!Frame::decode_header(header, Frame::HEADER, mtype, payload_len)) { aborted.store(true); return true; }
+    if (!Frame::decode_header(header, Frame::HEADER, mtype, payload_len)) break;
     std::vector<std::uint8_t> bytes(Frame::HEADER + payload_len);
     std::memcpy(bytes.data(), header, Frame::HEADER);
-    if (payload_len > 0) {
-      std::vector<std::uint8_t> p(payload_len);
-      if (read_exact(in_fd, p.data(), payload_len, closed).failed() || closed) { aborted.store(true); return true; }
-      std::memcpy(&bytes[Frame::HEADER], p.data(), payload_len);
-    }
+    if (payload_len > 0 && !read_exact(in_fd, &bytes[Frame::HEADER], payload_len, aborted)) break;
     ++seq;
 
     const TransportFault* applied = nullptr;
@@ -153,24 +175,21 @@ bool forward_frames(int in_fd, int out_fd, Direction dir,
       break;
     }
 
-    auto forward = [&](const std::vector<std::uint8_t>& data, int count) {
-      for (int i = 0; i < count; ++i) {
-        std::size_t sent = 0;
-        tcp_send_all(out_fd, data.data(), data.size(), sent);
-        ++stats.frames_forwarded;
-      }
-    };
-
+    int copies = 1;
+    bool hold = false;
     if (applied) {
-      ++stats.faults_applied;
+      ++stats_.faults_applied;
       switch (applied->kind) {
-        case TransportFaultKind::TF_DROP: ++stats.dropped; continue;
+        case TransportFaultKind::TF_DROP:
+          ++stats_.dropped;
+          copies = 0;
+          break;
         case TransportFaultKind::TF_DUPLICATE:
-          ++stats.duplicated;
-          forward(bytes, 2);
-          continue;
+          ++stats_.duplicated;
+          copies = 2;
+          break;
         case TransportFaultKind::TF_TRUNCATE: {
-          ++stats.truncated;
+          ++stats_.truncated;
           std::size_t cut = static_cast<std::size_t>(applied->offset);
           if (cut < Frame::HEADER) cut = Frame::HEADER;
           if (cut > bytes.size()) cut = bytes.size();
@@ -180,43 +199,49 @@ bool forward_frames(int in_fd, int out_fd, Direction dir,
           bytes[10] = static_cast<std::uint8_t>((newlen >> 16) & 0xff);
           bytes[11] = static_cast<std::uint8_t>((newlen >> 24) & 0xff);
           bytes.resize(cut);
-          forward(bytes, 1);
-          continue;
+          break;
         }
         case TransportFaultKind::TF_CORRUPT: {
-          ++stats.corrupted;
+          // Only payload bytes are corrupted; an offset in the header (or past
+          // the frame) leaves the frame intact and is not counted.
           int off = applied->offset;
-          if (off >= static_cast<int>(Frame::HEADER) && off < static_cast<int>(bytes.size()))
+          if (off >= static_cast<int>(Frame::HEADER) && off < static_cast<int>(bytes.size())) {
             bytes[static_cast<std::size_t>(off)] ^= 0xa5;
-          forward(bytes, 1);
-          continue;
-        }
-        case TransportFaultKind::TF_REORDER: {
-          ++stats.reordered;
-          if (!pending.empty()) {
-            std::vector<std::uint8_t> tmp = pending;
-            pending.assign(bytes.begin(), bytes.end());
-            forward(tmp, 1);
-          } else {
-            pending.assign(bytes.begin(), bytes.end());
+            ++stats_.corrupted;
           }
-          continue;
+          break;
         }
+        case TransportFaultKind::TF_REORDER:
+          ++stats_.reordered;
+          hold = true;
+          break;
         case TransportFaultKind::TF_DELAY:
-          ++stats.delayed;
+          ++stats_.delayed;
           std::this_thread::sleep_for(std::chrono::milliseconds(40));
-          forward(bytes, 1);
-          continue;
+          break;
         case TransportFaultKind::TF_HALF_CLOSE:
         case TransportFaultKind::TF_CLOSE:
           aborted.store(true);
-          return false;
+          return;
       }
     }
-    forward(bytes, 1);
+    if (hold) {
+      // Hold this frame back; a frame already held goes out in its place.
+      if (!pending.empty()) forward(pending, 1);
+      pending = std::move(bytes);
+      continue;
+    }
+    forward(bytes, copies);
+    // A held frame goes out right after the next delivered frame.
+    if (copies > 0 && !pending.empty()) {
+      forward(pending, 1);
+      pending.clear();
+    }
   }
+  // A frame still held when the stream ends is delivered last, not dropped.
+  if (!pending.empty()) forward(pending, 1);
+  aborted.store(true);
 }
-} // namespace
 
 void FaultyTransport::accept_loop() {
   while (running_.load()) {
@@ -236,16 +261,27 @@ void FaultyTransport::accept_loop() {
 }
 
 void FaultyTransport::run_connection(int client_fd, int target_fd) {
-  std::vector<TransportFault> local_faults = faults_;
-  TransportStats stats;
+  std::vector<TransportFault> local_faults;
+  {
+    std::lock_guard<std::mutex> lk(faults_mu_);
+    local_faults = faults_;
+  }
+  // Statistics describe this connection from its start, live.
+  stats_.frames_forwarded = 0;
+  stats_.faults_applied = 0;
+  stats_.dropped = 0;
+  stats_.truncated = 0;
+  stats_.corrupted = 0;
+  stats_.duplicated = 0;
+  stats_.delayed = 0;
+  stats_.reordered = 0;
   std::atomic<bool> aborted{false};
-  std::thread c2s([&] { forward_frames(client_fd, target_fd, Direction::C2S, local_faults, stats, aborted); });
-  std::thread s2c([&] { forward_frames(target_fd, client_fd, Direction::S2C, local_faults, stats, aborted); });
+  std::thread c2s([&] { forward_frames(client_fd, target_fd, Direction::C2S, local_faults, aborted); });
+  std::thread s2c([&] { forward_frames(target_fd, client_fd, Direction::S2C, local_faults, aborted); });
   c2s.join();
   s2c.join();
   tcp_close(client_fd);
   tcp_close(target_fd);
-  stats_ = stats;
 }
 
 } // namespace chaoslab
