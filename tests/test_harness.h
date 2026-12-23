@@ -28,4 +28,4 @@ inline void expect(bool cond, const char* file, int line, const char* expr) {
 #define EXPECT_LE(a, b) do { auto _a = (a); auto _b = (b); testharness::expect(_a <= _b, __FILE__, __LINE__, #a " <= " #b); } while (0)
 #define EXPECT_LT(a, b) do { auto _a = (a); auto _b = (b); testharness::expect(_a < _b, __FILE__, __LINE__, #a " < " #b); } while (0)
 #define EXPECT_GT(a, b) do { auto _a = (a); auto _b = (b); testharness::expect(_a > _b, __FILE__, __LINE__, #a " > " #b); } while (0)
-#define RUN_ALL   int main() {     for (auto& t : testharness::registry()) { std::printf("RUN %s\n", t.name.c_str()); t.fn(); }     std::printf("checks=%d failures=%d\n", testharness::checks(), testharness::failures());     return testharness::failures() ? 1 : 0;   }
+#define RUN_ALL   int main(int argc, char** argv) {     const std::string only = argc == 3 && std::string(argv[1]) == "--only" ? argv[2] : "";     for (auto& t : testharness::registry()) { if (!only.empty() && t.name != only) continue; std::printf("RUN %s\n", t.name.c_str()); t.fn(); }     std::printf("checks=%d failures=%d\n", testharness::checks(), testharness::failures());     return testharness::failures() ? 1 : 0;   }

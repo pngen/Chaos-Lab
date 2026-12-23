@@ -7,6 +7,7 @@ namespace chaoslab {
 std::uint64_t SplitMix64::uniform(std::uint64_t lo, std::uint64_t hi) noexcept {
   if (hi <= lo) return lo;
   std::uint64_t span = hi - lo + 1;
+  if (span == 0) return next();  // the full 64-bit range
   return lo + (next() % span);
 }
 

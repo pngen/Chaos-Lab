@@ -1,6 +1,9 @@
 @PACKAGE_INIT@
 
 include(CMakeFindDependencyMacro)
+if(@CHAOSLAB_PACKAGE_HAS_CUDA@)
+  find_dependency(CUDAToolkit)
+endif()
 include("${CMAKE_CURRENT_LIST_DIR}/ChaosLabTargets.cmake")
 
 check_required_components(ChaosLab)

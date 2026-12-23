@@ -16,7 +16,7 @@ std::string to_hex(std::uint64_t value) noexcept {
 }
 
 bool from_hex(std::string_view s, std::uint64_t& out) noexcept {
-  if (s.empty()) return false;
+  if (s.empty() || s.size() > 16) return false;  // more digits do not fit
   std::uint64_t v = 0;
   for (char c : s) {
     int nib = -1;

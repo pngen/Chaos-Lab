@@ -8,6 +8,8 @@ namespace chaoslab {
 namespace proto {
 
 Status send_frame(int fd, std::uint32_t type, const std::string& payload) {
+  if (payload.size() > Frame::MAX_PAYLOAD)
+    return Status::error(StatusCode::invalid_argument, "frame too large");
   Frame f;
   f.type = type;
   f.payload.assign(payload.begin(), payload.end());
@@ -30,7 +32,7 @@ Status recv_frame(int fd, std::uint32_t& type, std::string& payload) {
   std::uint32_t len = 0;
   if (!Frame::decode_header(hdr, Frame::HEADER, type, len))
     return Status::error(StatusCode::protocol_error, "bad frame header");
-  if (len > (64u << 20))
+  if (len > Frame::MAX_PAYLOAD)
     return Status::error(StatusCode::protocol_error, "frame too large");
   if (len > 0) {
     std::vector<std::uint8_t> body(len);

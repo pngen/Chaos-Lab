@@ -25,7 +25,8 @@ struct TcpSocket {
 Status tcp_init();
 void tcp_shutdown() noexcept;
 
-/// Create a listening socket bound to the given port (0 = ephemeral). On success
+/// Create a listening socket bound to the given loopback port (0 = ephemeral).
+/// The laboratory never listens on another interface. On success
 /// writes the bound port to out_port.
 Status tcp_listen(std::uint16_t port, int& out_fd, std::uint16_t& out_port);
 
@@ -47,6 +48,13 @@ bool tcp_last_recv_timed_out() noexcept;
 
 /// Set receive timeout in ms.
 Status tcp_set_recv_timeout(int fd, int timeout_ms);
+
+/// End the sending direction; the peer can still send.
+void tcp_half_close(int fd) noexcept;
+
+/// End the connection and wake threads blocked on it. Unlike tcp_close it may
+/// be called while other threads use the socket.
+void tcp_interrupt(int fd) noexcept;
 
 void tcp_close(int& fd) noexcept;
 

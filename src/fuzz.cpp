@@ -31,21 +31,6 @@ constexpr std::array<FaultCategory, 20> kPool = {
   FaultCategory::DEVICE_MEMORY_PRESSURE
 };
 
-FaultScope scope_for(FaultCategory c) {
-  switch (c) {
-    case FaultCategory::STALE_EPOCH: case FaultCategory::STALE_BOOT:
-    case FaultCategory::STALE_ATTEMPT: case FaultCategory::STALE_GENERATION:
-      return FaultScope::AUTHORITY;
-    case FaultCategory::DUPLICATE_MESSAGE: case FaultCategory::CONFLICTING_DUPLICATE:
-    case FaultCategory::CONNECTION_DROP: case FaultCategory::FRAME_CORRUPTION:
-      return FaultScope::CONNECTION;
-    case FaultCategory::PERSISTENCE_TRUNCATION: case FaultCategory::PERSISTENCE_CORRUPTION:
-      return FaultScope::PERSISTENCE;
-    case FaultCategory::RESOURCE_EXHAUSTION: return FaultScope::RESERVATION;
-    case FaultCategory::RECOVERY_FAILURE: return FaultScope::PROCESS;
-    default: return FaultScope::PROCESS;
-  }
-}
 } // namespace
 
 CampaignFuzzer::CampaignFuzzer(std::uint64_t seed) : seed_(seed), rng_(seed) {}
@@ -68,14 +53,22 @@ void CampaignFuzzer::add_random_worker(ChaosCampaign& c, int idx) {
 // Ensure the coordinator target exists (workers reference a coordinator via faults).
 void CampaignFuzzer::add_fault(ChaosCampaign& c, int idx) {
   FaultCategory cat = pick_category();
-  TargetId target = TargetId((1ULL << 63) | static_cast<std::uint64_t>((idx % 3) + 1));
   // If no worker target exists yet, ensure at least one target.
   if (c.targets.empty()) add_random_worker(c, 0);
+  // Only targets of the campaign: the coordinator for its own death, else one
+  // of the workers.
+  std::vector<TargetId> workers;
+  TargetId target = c.targets.front().id;
+  for (auto& t : c.targets) if (t.kind == TargetKind::WORKER) workers.push_back(t.id);
+  if (!workers.empty()) target = workers[static_cast<std::size_t>(idx) % workers.size()];
+  if (cat == FaultCategory::COORDINATOR_DEATH) {
+    for (auto& t : c.targets) if (t.kind == TargetKind::COORDINATOR) target = t.id;
+  }
   FaultSpec f;
   f.id = FaultId(static_cast<std::uint64_t>(c.fault_schedule.size() + 1));
   f.category = cat;
   f.source = FaultSource::INJECTED;
-  f.scope = scope_for(cat);
+  f.scope = fault_default_scope(cat);
   f.severity = Severity::HIGH;
   f.timing = Timing::AT_EVENT;
   f.target = target;
@@ -92,6 +85,8 @@ ChaosCampaign CampaignFuzzer::generate(int max_workers, int max_faults) {
   c.generation = CampaignGeneration(1);
   c.purpose = "fuzzed campaign seed=" + std::to_string(seed_);
 
+  max_workers = std::max(max_workers, 1);
+  max_faults = std::max(max_faults, 1);
   int workers = static_cast<int>(1 + rng_.below(static_cast<std::uint64_t>(max_workers)));
   for (int i = 0; i < workers; ++i) add_random_worker(c, i);
 
@@ -142,16 +137,21 @@ ChaosCampaign reduce_campaign(const ChaosCampaign& original,
                               const std::function<bool(const ChaosCampaign&)>& still_fails) {
   ChaosCampaign reduced = original;
 
-  // Remove faults one at a time, greedily.
-  for (std::size_t i = 0; i < reduced.fault_schedule.size();) {
-    ChaosCampaign trial = reduced;
-    trial.fault_schedule.erase(trial.fault_schedule.begin() + static_cast<std::ptrdiff_t>(i));
-    if (still_fails(trial)) {
-      reduced = std::move(trial);
-      // Don't advance: erase shifted the tail down.
-      continue;
+  // Remove faults one at a time until none can be removed: a fault that was
+  // needed at first may be redundant once a later one is gone.
+  for (bool removed = true; removed;) {
+    removed = false;
+    for (std::size_t i = 0; i < reduced.fault_schedule.size();) {
+      ChaosCampaign trial = reduced;
+      trial.fault_schedule.erase(trial.fault_schedule.begin() + static_cast<std::ptrdiff_t>(i));
+      if (still_fails(trial)) {
+        reduced = std::move(trial);
+        removed = true;
+        // Don't advance: erase shifted the tail down.
+        continue;
+      }
+      ++i;
     }
-    ++i;
   }
 
   // Remove worker targets that are not referenced by any remaining fault.
@@ -162,7 +162,11 @@ ChaosCampaign reduce_campaign(const ChaosCampaign& original,
     }
     if (!referenced && reduced.targets[i].kind != TargetKind::COORDINATOR) {
       ChaosCampaign trial = reduced;
+      const TargetId gone = trial.targets[i].id;
       trial.targets.erase(trial.targets.begin() + static_cast<std::ptrdiff_t>(i));
+      // Nothing may refer to the removed target any more.
+      std::erase_if(trial.cleanup_actions, [&](const CleanupAction& a) { return a.target == gone; });
+      std::erase_if(trial.preconditions, [&](const Precondition& p) { return p.target == gone; });
       if (still_fails(trial)) {
         reduced = std::move(trial);
         continue;

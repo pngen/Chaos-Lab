@@ -17,7 +17,7 @@ enum class MutationKind {
   OVERWRITE_MAGIC,    // overwrite the first 4 bytes with 0xDEAD
   OVERWRITE_VERSION,  // overwrite a version field at an offset
   ZERO_RANGE,         // zero a byte range
-  WRITE_PARTIAL_TEMP, // write an incomplete temp artifact and leave it
+  WRITE_PARTIAL_TEMP, // write the first `length` bytes to <path>.tmp and leave it
   Last
 };
 

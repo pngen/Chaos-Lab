@@ -30,6 +30,10 @@ struct DeviceInfo {
 /// Query the CUDA device. Returns ok even if no device (name empty).
 Status cuda_query_device(DeviceInfo& out);
 
+/// Device bytes this process holds through DeviceBuffer. The free memory of the
+/// whole GPU also moves with every other program on it and proves no leak here.
+std::uint64_t cuda_live_bytes() noexcept;
+
 /// RAII handle to a real device buffer.
 class DeviceBuffer {
 public:

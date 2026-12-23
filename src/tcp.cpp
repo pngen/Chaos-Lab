@@ -49,12 +49,13 @@ Status tcp_listen(std::uint16_t port, int& out_fd, std::uint16_t& out_port) {
 #ifdef _WIN32
   SOCKET s = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
   if (s == INVALID_SOCKET) return Status::error(StatusCode::io_error, "socket(): " + sockerr());
-  BOOL reuse = TRUE;
-  setsockopt(s, SOL_SOCKET, SO_REUSEADDR, reinterpret_cast<const char*>(&reuse), sizeof reuse);
+  // SO_REUSEADDR would let a second listener take over part of the connections.
+  BOOL exclusive = TRUE;
+  setsockopt(s, SOL_SOCKET, SO_EXCLUSIVEADDRUSE, reinterpret_cast<const char*>(&exclusive), sizeof exclusive);
   sockaddr_in a;
   std::memset(&a, 0, sizeof a);
   a.sin_family = AF_INET;
-  a.sin_addr.s_addr = htonl(INADDR_ANY);
+  a.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
   a.sin_port = htons(port);
   if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) == SOCKET_ERROR) {
     closesocket(s);
@@ -76,7 +77,7 @@ Status tcp_listen(std::uint16_t port, int& out_fd, std::uint16_t& out_port) {
   int yes = 1;
   setsockopt(s, SOL_SOCKET, SO_REUSEADDR, &yes, sizeof yes);
   sockaddr_in a; std::memset(&a, 0, sizeof a);
-  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_ANY); a.sin_port = htons(port);
+  a.sin_family = AF_INET; a.sin_addr.s_addr = htonl(INADDR_LOOPBACK); a.sin_port = htons(port);
   if (bind(s, reinterpret_cast<sockaddr*>(&a), sizeof a) < 0) { close(s); return Status::error(StatusCode::io_error, "bind()"); }
   if (listen(s, 16) < 0) { close(s); return Status::error(StatusCode::io_error, "listen()"); }
   sockaddr_in bound; socklen_t len = sizeof bound; getsockname(s, reinterpret_cast<sockaddr*>(&bound), &len);
@@ -192,6 +193,25 @@ Status tcp_set_recv_timeout(int fd, int timeout_ms) {
   setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &t, sizeof t);
 #endif
   return Status::ok();
+}
+
+void tcp_half_close(int fd) noexcept {
+#ifdef _WIN32
+  if (fd >= 0) ::shutdown(static_cast<SOCKET>(fd), SD_SEND);
+#else
+  if (fd >= 0) ::shutdown(fd, SHUT_WR);
+#endif
+}
+
+void tcp_interrupt(int fd) noexcept {
+#ifdef _WIN32
+  if (fd < 0) return;
+  ::shutdown(static_cast<SOCKET>(fd), SD_BOTH);
+  // shutdown alone does not wake a call that is already blocked.
+  ::CancelIoEx(reinterpret_cast<HANDLE>(static_cast<SOCKET>(fd)), nullptr);
+#else
+  if (fd >= 0) ::shutdown(fd, SHUT_RDWR);
+#endif
 }
 
 void tcp_close(int& fd) noexcept {

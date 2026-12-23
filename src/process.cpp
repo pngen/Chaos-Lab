@@ -34,12 +34,35 @@ std::string quote_arg(const std::string& a) {
   bool need = a.find_first_of(" \t\"") != std::string::npos;
   if (!need) return a;
   std::string out = "\"";
+  std::size_t backslashes = 0;
   for (char c : a) {
-    if (c == '"') out += "\\\"";
-    else out.push_back(c);
+    if (c == '\\') { ++backslashes; continue; }
+    // Backslashes are literal unless a quote follows: then each is doubled.
+    out.append(c == '"' ? 2 * backslashes + 1 : backslashes, '\\');
+    backslashes = 0;
+    out.push_back(c);
   }
+  out.append(2 * backslashes, '\\');  // the closing quote follows
   out += "\"";
   return out;
+}
+
+// Windows environment names are not case sensitive.
+bool same_name(const std::wstring& a, const std::wstring& b) {
+  return CompareStringOrdinal(a.c_str(), static_cast<int>(a.size()), b.c_str(), static_cast<int>(b.size()), TRUE) == CSTR_EQUAL;
+}
+
+// Children die with this process: a controller that is killed leaves no target
+// running.
+HANDLE owned_children_job() {
+  static const HANDLE job = [] {
+    HANDLE j = CreateJobObjectW(nullptr, nullptr);
+    JOBOBJECT_EXTENDED_LIMIT_INFORMATION info{};
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    if (j) SetInformationJobObject(j, JobObjectExtendedLimitInformation, &info, sizeof info);
+    return j;
+  }();
+  return job;
 }
 
 std::string build_command_line(const std::string& exe, const std::vector<std::string>& args) {
@@ -63,7 +86,7 @@ std::wstring build_environment_block(const std::map<std::string, std::string>& o
       if (eq != std::wstring::npos) {
         std::wstring key = entry.substr(0, eq);
         for (auto& [k, v] : overrides) {
-          if (widen(k) == key) {
+          if (same_name(widen(k), key)) {
             blk += key; blk += L'='; blk += widen(v); blk += L'\0';
             replaced = true;
             break;
@@ -84,7 +107,8 @@ std::wstring build_environment_block(const std::map<std::string, std::string>& o
     while (pos < scan.size()) {
       std::size_t end = scan.find(L'\0', pos);
       std::wstring entry = scan.substr(pos, end - pos);
-      if (entry.find(key + L'=') == 0) { found = true; break; }
+      const std::size_t eq = entry.find(L'=');
+      if (eq != std::wstring::npos && same_name(entry.substr(0, eq), key)) { found = true; break; }
       pos = end + 1;
     }
     if (!found) { blk += key; blk += L'='; blk += widen(v); blk += L'\0'; }
@@ -128,10 +152,12 @@ Status Process::launch(const std::string& executable,
 
   HANDLE child_out_read = nullptr, child_out_write = nullptr;
   HANDLE child_err_read = nullptr, child_err_write = nullptr;
-  if (!CreatePipe(&child_out_read, &child_out_write, &sa, 0)) {
+  // Large enough that a target nobody reads from does not block on its output.
+  constexpr DWORD kPipeBytes = 1u << 20;
+  if (!CreatePipe(&child_out_read, &child_out_write, &sa, kPipeBytes)) {
     return Status::error(StatusCode::process_error, "CreatePipe(stdout) failed: " + last_error_message());
   }
-  if (!CreatePipe(&child_err_read, &child_err_write, &sa, 0)) {
+  if (!CreatePipe(&child_err_read, &child_err_write, &sa, kPipeBytes)) {
     CloseHandle(child_out_read); CloseHandle(child_out_write);
     return Status::error(StatusCode::process_error, "CreatePipe(stderr) failed: " + last_error_message());
   }
@@ -142,23 +168,35 @@ Status Process::launch(const std::string& executable,
   std::wstring wdir = widen(working_dir);
   std::wstring envblk = build_environment_block(environment);
 
-  STARTUPINFOW si{};
-  si.cb = sizeof si;
-  si.dwFlags = STARTF_USESTDHANDLES;
-  si.hStdOutput = child_out_write;
-  si.hStdError = child_err_write;
+  STARTUPINFOEXW si{};
+  si.StartupInfo.cb = sizeof si;
+  si.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+  si.StartupInfo.hStdOutput = child_out_write;
+  si.StartupInfo.hStdError = child_err_write;
+  // The child gets these two handles only. It would otherwise inherit every
+  // socket of this process and keep connections and ports open.
+  HANDLE inherited[2] = {child_out_write, child_err_write};
+  SIZE_T attr_size = 0;
+  InitializeProcThreadAttributeList(nullptr, 1, 0, &attr_size);
+  std::vector<unsigned char> attr(attr_size);
+  si.lpAttributeList = reinterpret_cast<LPPROC_THREAD_ATTRIBUTE_LIST>(attr.data());
+  const bool attr_ok = InitializeProcThreadAttributeList(si.lpAttributeList, 1, 0, &attr_size) != 0;
+  const bool list_ok = attr_ok && UpdateProcThreadAttribute(si.lpAttributeList, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+                                                            inherited, sizeof inherited, nullptr, nullptr) != 0;
 
   PROCESS_INFORMATION pi{};
   std::vector<wchar_t> buf(cmdline.begin(), cmdline.end());
   buf.push_back(L'\0');
 
-  BOOL ok = CreateProcessW(
+  BOOL ok = list_ok && CreateProcessW(
       nullptr, buf.data(),
       nullptr, nullptr, TRUE,
-      CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT,
+      CREATE_NO_WINDOW | CREATE_UNICODE_ENVIRONMENT | CREATE_SUSPENDED | EXTENDED_STARTUPINFO_PRESENT,
       envblk.empty() ? nullptr : envblk.data(),
       wdir.empty() ? nullptr : wdir.c_str(),
-      &si, &pi);
+      &si.StartupInfo, &pi);
+  const DWORD launch_error = ok ? 0 : GetLastError();
+  if (attr_ok) DeleteProcThreadAttributeList(si.lpAttributeList);
 
   // Parent's write ends are no longer needed.
   CloseHandle(child_out_write);
@@ -168,8 +206,10 @@ Status Process::launch(const std::string& executable,
     CloseHandle(child_out_read);
     CloseHandle(child_err_read);
     return Status::error(StatusCode::process_error,
-                         "CreateProcess failed for '" + executable + "': " + last_error_message());
+                         "CreateProcess failed for '" + executable + "': " + last_error_message(launch_error));
   }
+  if (owned_children_job()) AssignProcessToJobObject(owned_children_job(), pi.hProcess);
+  ResumeThread(pi.hThread);
 
   out.process_ = pi.hProcess;
   out.pid_ = static_cast<std::uint64_t>(pi.dwProcessId);
@@ -183,34 +223,29 @@ Status Process::launch(const std::string& executable,
 
 bool Process::alive() {
   if (!process_) return false;
+  // An exit code cannot tell: STILL_ACTIVE (259) is a valid one.
+  if (WaitForSingleObject(static_cast<HANDLE>(process_), 0) != WAIT_OBJECT_0) return true;
   DWORD code = 0;
-  if (GetExitCodeProcess(static_cast<HANDLE>(process_), &code)) {
-    // STILL_ACTIVE (259) means running.
-    if (code == STILL_ACTIVE) return true;
-    exited_ = true; exit_code_ = static_cast<int>(code);
-    return false;
-  }
-  return true; // unknown; assume alive
+  GetExitCodeProcess(static_cast<HANDLE>(process_), &code);
+  exited_ = true; exit_code_ = static_cast<int>(code);
+  return false;
 }
 
 Status Process::terminate(bool graceful) {
   if (!process_) return Status::error(StatusCode::process_error, "no process");
+  if (!alive()) return Status::ok();  // it has ended on its own
   if (graceful) {
-    // Best-effort: no reliable graceful signal on Windows console apps; treat
-    // graceful as request and fall through to WaitForSingleObject briefly.
-    if (WaitForSingleObject(static_cast<HANDLE>(process_), 0) == WAIT_OBJECT_0) {
-      exited_ = true;
-      return Status::ok();
-    }
-    // Already dead or still running; a graceful path without a message loop
-    // cannot be forced, so we report that a forced kill is required.
+    // No reliable graceful signal for Windows console apps: a graceful path
+    // without a message loop cannot be forced, so we report that a forced kill
+    // is required.
     return Status::error(StatusCode::permission_denied,
                          "graceful termination not supported for this target; use forced kill");
   }
   if (!TerminateProcess(static_cast<HANDLE>(process_), 1)) {
     return Status::error(StatusCode::process_error, "TerminateProcess failed: " + last_error_message());
   }
-  exited_ = true;
+  // Termination has only been requested: wait() or alive() tells when the
+  // process is gone, and with which exit code.
   return Status::ok();
 }
 
@@ -219,6 +254,9 @@ Status Process::wait(std::uint32_t timeout_ms) {
   DWORD r = WaitForSingleObject(static_cast<HANDLE>(process_), timeout_ms);
   if (r == WAIT_TIMEOUT) {
     return Status::error(StatusCode::process_error, "wait timed out (" + std::to_string(timeout_ms) + " ms)");
+  }
+  if (r != WAIT_OBJECT_0) {
+    return Status::error(StatusCode::process_error, "wait failed: " + last_error_message());
   }
   DWORD code = 0;
   GetExitCodeProcess(static_cast<HANDLE>(process_), &code);

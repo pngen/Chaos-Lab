@@ -3,6 +3,8 @@
 #include "chaoslab/text.h"
 
 #include <algorithm>
+#include <charconv>
+#include <system_error>
 
 namespace chaoslab {
 
@@ -106,11 +108,16 @@ void FaultScheduler::plan(const ChaosCampaign& campaign) {
       else if (lower == "explicit_barrier") si.trigger = TriggerKind::EXPLICIT_BARRIER;
       else if (lower == "resource_threshold") si.trigger = TriggerKind::RESOURCE_THRESHOLD;
       else if (lower == "process_registration") si.trigger = TriggerKind::PROCESS_REGISTRATION;
+      else if (lower == "operation_phase") si.trigger = TriggerKind::OPERATION_PHASE;
     }
     si.trigger_name = f.param_or("trigger_name", std::string(trigger_kind_name(si.trigger)));
     if (const std::string* at = f.param("at_count")) {
       std::uint64_t v = 0;
-      if (from_hex(*at, v)) si.at_count = v; else si.at_count = 1;
+      // Decimal like every other parameter; hexadecimal with a 0x prefix.
+      const bool hex = starts_with(to_lower(*at), "0x");
+      const char* end = at->data() + at->size();
+      const auto r = std::from_chars(at->data() + (hex ? 2 : 0), end, v, hex ? 16 : 10);
+      si.at_count = r.ec == std::errc{} && r.ptr == end ? v : 1;
     }
     si.order = order++;
     schedule_.push_back(std::move(si));

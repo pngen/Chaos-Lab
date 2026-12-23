@@ -104,7 +104,7 @@ private:
   std::uint64_t target_counter_{1};
   std::uint64_t fault_counter_{1};
   std::uint64_t assertion_counter_{1};
-  const std::uint64_t seed_;
+  std::uint64_t seed_;
 };
 
 } // namespace chaoslab

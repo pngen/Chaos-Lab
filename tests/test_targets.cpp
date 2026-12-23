@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <fstream>
 #include <string>
 #include <thread>
 #include <vector>
@@ -284,6 +285,125 @@ TEST(regression_restart_from_state_file_advances_authority) {
     tcp_close(w);
     tcp_close(ctl);
   }
+  std::remove(state.c_str());
+  std::remove((state + ".tmp").c_str());
+  tcp_shutdown();
+}
+// The worker of a completion was not checked: under another worker's id the
+// same attempt was committed a second time.
+TEST(regression_attempt_commits_once) {
+  EXPECT_TRUE(tcp_init().okay());
+  {
+    Coordinator c;
+    EXPECT_TRUE(c.start());
+    int w = connect_to(c.port);
+    int ctl = connect_to(c.port);
+    std::uint32_t t = 0;
+    std::string p;
+    EXPECT_TRUE(request(w, proto::REGISTER, "A|1|100", t, p));
+    EXPECT_TRUE(request(ctl, proto::SUBMIT, "1|op", t, p));
+    Authority a;
+    EXPECT_TRUE(parse_authority(p, a));
+    EXPECT_TRUE(request(ctl, proto::COMPLETE, complete_payload(a, 1, 100, "r"), t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::COMPLETE_ACK));
+    EXPECT_TRUE(request(ctl, proto::COMPLETE, complete_payload(a, 2, 100, "r"), t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::COMPLETE_REJECTED));
+    EXPECT_TRUE(request(ctl, proto::GET_STATE, "", t, p));
+    EXPECT_TRUE(p.find("committed=1\n") != std::string::npos);
+    tcp_close(w);
+    tcp_close(ctl);
+  }
+  tcp_shutdown();
+}
+
+// After a worker had registered with a fresh boot, a completion of its earlier
+// incarnation was still accepted.
+TEST(regression_superseded_boot_cannot_complete) {
+  EXPECT_TRUE(tcp_init().okay());
+  {
+    Coordinator c;
+    EXPECT_TRUE(c.start());
+    int old_boot = connect_to(c.port);
+    int new_boot = connect_to(c.port);
+    std::uint32_t t = 0;
+    std::string p;
+    int ctl = connect_to(c.port);
+    EXPECT_TRUE(request(old_boot, proto::REGISTER, "A|1|100", t, p));
+    EXPECT_TRUE(request(ctl, proto::SUBMIT, "1|op", t, p));
+    Authority a;
+    EXPECT_TRUE(parse_authority(p, a));
+    EXPECT_TRUE(request(new_boot, proto::REGISTER, "A|1|101", t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::REGISTERED));
+    EXPECT_TRUE(request(ctl, proto::COMPLETE, complete_payload(a, 1, 100, "late"), t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::COMPLETE_REJECTED));
+    EXPECT_EQ(p, std::string("stale_boot"));
+    tcp_close(old_boot);
+    tcp_close(new_boot);
+    tcp_close(ctl);
+  }
+  tcp_shutdown();
+}
+
+// A connection could register a second worker (the loss of the first one then
+// went unnoticed), and a malformed registration got no answer at all.
+TEST(regression_registration_is_answered_and_single) {
+  EXPECT_TRUE(tcp_init().okay());
+  {
+    Coordinator c;
+    EXPECT_TRUE(c.start());
+    int w = connect_to(c.port);
+    int bad = connect_to(c.port);
+    std::uint32_t t = 0;
+    std::string p;
+    EXPECT_TRUE(request(w, proto::REGISTER, "A|1|100", t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::REGISTERED));
+    EXPECT_TRUE(request(w, proto::REGISTER, "B|2|200", t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::COMPLETE_REJECTED));
+    EXPECT_TRUE(request(bad, proto::REGISTER, "A|x|1", t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::COMPLETE_REJECTED));
+    tcp_close(w);
+    tcp_close(bad);
+  }
+  tcp_shutdown();
+}
+
+// SHUTDOWN was acknowledged, but the coordinator went on running.
+TEST(regression_coordinator_shuts_down_when_asked) {
+  EXPECT_TRUE(tcp_init().okay());
+  {
+    Coordinator c;
+    EXPECT_TRUE(c.start());
+    int w = connect_to(c.port);  // an idle worker must not hold it up
+    int ctl = connect_to(c.port);
+    std::uint32_t t = 0;
+    std::string p;
+    EXPECT_TRUE(request(w, proto::REGISTER, "A|1|100", t, p));
+    EXPECT_TRUE(request(ctl, proto::SHUTDOWN, "", t, p));
+    EXPECT_EQ(t, static_cast<std::uint32_t>(proto::PONG));
+    EXPECT_TRUE(c.proc.wait(INFINITE).okay());
+    EXPECT_EQ(c.proc.exit_code(), 0);
+    tcp_close(w);
+    tcp_close(ctl);
+  }
+  tcp_shutdown();
+}
+
+// A damaged state file was read as far as it went, or ignored: the coordinator
+// started again with authority it had already handed out.
+TEST(regression_damaged_state_is_refused) {
+  const std::string state = "test_targets_damaged_" + std::to_string(GetCurrentProcessId()) + ".state";
+  const std::string good = "epoch=15;attempt=12;gen=12;dispatch=12;boot=4;worker=1\ncommitted=11";
+  auto started = [&](const std::string& content) {
+    { std::ofstream(state, std::ios::binary) << content; }
+    Coordinator c;
+    return c.start({"--state-file", state});
+  };
+  EXPECT_TRUE(tcp_init().okay());
+  EXPECT_TRUE(started(good));  // written before the checksum was added
+  EXPECT_FALSE(started("epoch=1"));
+  EXPECT_FALSE(started(good.substr(0, 20)));
+  EXPECT_FALSE(started("epoch=x" + good.substr(8)));
+  EXPECT_FALSE(started(good + "\nsha256=0000"));
   std::remove(state.c_str());
   std::remove((state + ".tmp").c_str());
   tcp_shutdown();

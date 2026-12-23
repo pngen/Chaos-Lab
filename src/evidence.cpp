@@ -3,6 +3,7 @@
 #include "chaoslab/text.h"
 
 #include <array>
+#include <chrono>
 
 namespace chaoslab {
 
@@ -132,6 +133,10 @@ EvidenceId EvidenceRecorder::record(EvidenceKind kind, std::string phase,
   ev.id = EvidenceId(static_cast<std::uint64_t>(next_seq_ + 1));
   ev.kind = kind;
   ev.seq = next_seq_++;
+  // Observed host time. It is part of the JSON form only: the text form and the
+  // digest stay reproducible.
+  ev.timestamp_ns = static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(
+      std::chrono::system_clock::now().time_since_epoch()).count());
   ev.phase = std::move(phase);
   ev.fields = std::move(fields);
   ev.payload = std::move(payload);
@@ -238,8 +243,11 @@ bool EvidenceRecorder::parse_text(std::string_view text, std::vector<EvidenceRec
     std::uint64_t seq = 0;
     if (!from_hex(parts[0], seq)) return false;
     ev.seq = static_cast<std::int64_t>(seq);
-    ev.kind = EvidenceKind::MISC;
-    for (std::size_t i = 0; i < kKindNames.size(); ++i) if (parts[1] == kKindNames[i]) { ev.kind = static_cast<EvidenceKind>(i); break; }
+    bool known_kind = false;
+    for (std::size_t i = 0; i < kKindNames.size() && !known_kind; ++i) {
+      if (parts[1] == kKindNames[i]) { ev.kind = static_cast<EvidenceKind>(i); known_kind = true; }
+    }
+    if (!known_kind) return false;
     ev.phase = unesc(parts[2]);
     if (!parts[3].empty()) {
       for (std::string_view item : split_unescaped(parts[3], ',')) {

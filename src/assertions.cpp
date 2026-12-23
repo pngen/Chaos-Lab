@@ -68,18 +68,20 @@ AssertionResult evaluate_assertion(const AssertionSpec& spec, const RunFacts& fa
   switch (spec.kind) {
     case AssertionKind::ASSERT_ACCEPTED:
       r.expected = "accepted";
-      obs = facts.accepted ? "accepted" : "rejected";
+      obs = facts.accepted ? "accepted" : facts.rejected ? "rejected" : "no_answer";
       pass = facts.accepted;
       break;
     case AssertionKind::ASSERT_REJECTED:
       r.expected = "rejected";
-      obs = facts.rejected ? "rejected" : "accepted";
+      obs = facts.rejected ? "rejected" : facts.accepted ? "accepted" : "no_answer";
       pass = facts.rejected;
       break;
     case AssertionKind::ASSERT_STATE:
-      r.expected = facts.expected_state;
+      // The state the assertion declares counts; facts only supply one for an
+      // assertion that declares none.
+      r.expected = spec.param("state") ? *spec.param("state") : facts.expected_state;
       obs = facts.state;
-      pass = (facts.state == facts.expected_state);
+      pass = (facts.state == r.expected);
       break;
     case AssertionKind::ASSERT_TERMINAL:
       r.expected = "terminal";
@@ -120,13 +122,15 @@ AssertionResult evaluate_assertion(const AssertionSpec& spec, const RunFacts& fa
     case AssertionKind::ASSERT_DIGEST_EQUAL: {
       r.expected = facts.digest_expected;
       obs = facts.digest_actual;
-      pass = (facts.digest_actual == facts.digest_expected);
+      // Two missing digests are no evidence of equality.
+      pass = !facts.digest_actual.empty() && facts.digest_actual == facts.digest_expected;
       break;
     }
     case AssertionKind::ASSERT_DIGEST_DIFFERENT: {
       r.expected = "different_from=" + facts.digest_expected;
       obs = facts.digest_actual;
-      pass = (facts.digest_actual != facts.digest_expected);
+      pass = !facts.digest_actual.empty() && !facts.digest_expected.empty() &&
+             facts.digest_actual != facts.digest_expected;
       break;
     }
     case AssertionKind::ASSERT_RECOVERY_COMPLETE:

@@ -8,6 +8,8 @@
 #include <chrono>
 #include <cstdint>
 #include <cstdlib>
+#include <fstream>
+#include <iterator>
 #include <string>
 #include <thread>
 #include <vector>
@@ -108,5 +110,78 @@ TEST(regression_cli_parses_hex_seeds) {
   EXPECT_TRUE(out.find("seed=43981 ") != std::string::npos);
   out = run_chaos({"reduce", "0x1234"}, rc, pid);
   EXPECT_TRUE(out.find("seed=4660 ") != std::string::npos);
+}
+// `chaos run` printed the campaign and reported success without running it, for
+// any name; `repeat` ran the worker-death campaign whatever it was asked for.
+TEST(regression_run_runs_the_named_campaign) {
+  int rc = 0;
+  std::uint64_t pid = 0;
+  std::string out = run_chaos({"run", "worker-death"}, rc, pid);
+  EXPECT_EQ(rc, 0);
+  EXPECT_TRUE(out.find("run_0|PASS") != std::string::npos);
+  out = run_chaos({"run", "persistence-corruption"}, rc, pid);
+  std::printf("%s", out.c_str());
+  EXPECT_EQ(rc, 0);
+  EXPECT_TRUE(out.find("persistence rejects=7/7") != std::string::npos);
+  out = run_chaos({"repeat", "resource-pressure", "--count", "2"}, rc, pid);
+  EXPECT_EQ(rc, 0);
+  EXPECT_TRUE(out.find("resource target=") != std::string::npos);
+  out = run_chaos({"run", "transport-cut"}, rc, pid);
+  std::printf("%s", out.c_str());
+  EXPECT_EQ(rc, 0);
+  for (const char* unknown : {"run", "repeat", "scenario", "inspect", "race"}) {
+    run_chaos({unknown, "no-such-campaign"}, rc, pid);
+    EXPECT_NE(rc, 0);
+  }
+}
+
+// Zero runs passed: --count 0, or a count that is no number.
+TEST(regression_a_campaign_needs_a_run) {
+  int rc = 0;
+  std::uint64_t pid = 0;
+  for (const char* count : {"0", "-3", "many"}) {
+    run_chaos({"multiprocess", "--count", count}, rc, pid);
+    EXPECT_NE(rc, 0);
+  }
+}
+
+// The assertions of a run were neither evaluated by the engine nor recorded with
+// their outcome, and missing evidence compared as equal.
+TEST(regression_run_records_its_assertions) {
+  int rc = 0;
+  std::uint64_t pid = 0;
+  run_chaos({"multiprocess", "--count", "1"}, rc, pid);
+  EXPECT_EQ(rc, 0);
+  std::ifstream f("evidence/run_0/evidence.txt", std::ios::binary);
+  const std::string text((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+  for (const char* fact : {"|seed|", "|target_version|", "|process_exit|", "status=passed", "superseded boot"})
+    EXPECT_TRUE(text.find(fact) != std::string::npos);
+  run_chaos({"replay", "evidence/run_0"}, rc, pid);
+  EXPECT_EQ(rc, 0);
+  run_chaos({"compare", "evidence/run_0", "evidence/run_0"}, rc, pid);
+  EXPECT_EQ(rc, 0);
+  run_chaos({"compare", "evidence/none", "evidence/none"}, rc, pid);
+  EXPECT_NE(rc, 0);
+  run_chaos({"evidence", "evidence/none"}, rc, pid);
+  EXPECT_NE(rc, 0);
+}
+
+// The targets of a controller that was killed went on running.
+TEST(regression_targets_die_with_their_controller) {
+  Process p;
+  EXPECT_TRUE(Process::launch(chaos_exe(), {"storm-worker", "--count", "100000"}, "", {}, p).okay());
+  std::vector<DWORD> targets;
+  while (targets.size() < 2 && p.alive()) targets = running_targets_of(p.pid());
+  EXPECT_TRUE(targets.size() >= 2);
+  const std::uint64_t pid = p.pid();
+  p.terminate(false);
+  p.wait(INFINITE);
+  std::vector<DWORD> left = running_targets_of(pid);
+  for (int i = 0; i < 100 && !left.empty(); ++i) {  // they are being ended by the system
+    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+    left = running_targets_of(pid);
+  }
+  EXPECT_TRUE(left.empty());
+  terminate_all(left);
 }
 RUN_ALL

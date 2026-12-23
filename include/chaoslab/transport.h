@@ -20,6 +20,7 @@ struct Frame {
 
   static constexpr std::uint32_t MAGIC = 0x4348414fu; // 'CHAO'
   static constexpr std::size_t HEADER = 12;
+  static constexpr std::uint32_t MAX_PAYLOAD = 64u << 20;
 
   std::vector<std::uint8_t> encode() const;
   /// Decodes one frame from a buffer. On success sets out and consumed; returns
@@ -97,7 +98,8 @@ private:
   void run_connection(int client_fd, int target_fd);
   void forward_frames(int in_fd, int out_fd, Direction dir,
                       const std::vector<TransportFault>& faults, std::atomic<bool>& aborted);
-  bool read_exact(int fd, std::uint8_t* buf, std::size_t n, const std::atomic<bool>& aborted) const;
+  enum class ReadResult { complete, closed, failed };
+  ReadResult read_exact(int fd, std::uint8_t* buf, std::size_t n, const std::atomic<bool>& aborted) const;
 
   std::atomic<bool> running_{false};
   std::atomic<int> server_fd_{-1};
@@ -105,6 +107,10 @@ private:
   std::uint16_t target_port_{0};
   std::uint16_t listen_port_{0};
   std::thread accept_thread_;
+  // Sockets of the current connection, so that stop() can end it.
+  std::mutex conn_mu_;
+  int conn_client_ = -1;
+  int conn_target_ = -1;
   std::mutex faults_mu_;
   std::vector<TransportFault> faults_;
   LiveStats stats_;

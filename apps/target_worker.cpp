@@ -67,8 +67,13 @@ void handle_dispatch(const std::string& payload, int fd) {
   std::string work = parts[4];
   proto::send_frame(fd, proto::MsgType::WORK_STARTED, "started");
 #ifdef CHAOSLAB_HAS_CUDA
-  if (g_cuda && cuda_roundtrip()) {
-    // The result incorporates the GPU verification.
+  if (g_cuda) {
+    // The result incorporates the GPU verification: without it the work has
+    // failed and is not reported as complete.
+    if (!cuda_roundtrip()) {
+      printf("FAILED|attempt=%s;cuda\n", attempt.c_str()); fflush(stdout);
+      return;
+    }
     work += ":gpu";
   }
 #endif
@@ -104,8 +109,8 @@ int main(int argc, char** argv) {
   if (g_smoke) {
     if (tcp_init().failed()) { printf("ERR|tcp_init\n"); return 2; }
 #ifdef CHAOSLAB_HAS_CUDA
-    bool ok = cuda_roundtrip();
-    printf("SMOKE|result=%d\n", ok ? 1 : 0); fflush(stdout);
+    bool ok = cuda_roundtrip() && cuda_live_bytes() == 0;
+    printf("SMOKE|result=%d;live_bytes=%llu\n", ok ? 1 : 0, (unsigned long long)cuda_live_bytes()); fflush(stdout);
     tcp_shutdown();
     return ok ? 0 : 1;
 #else
@@ -114,6 +119,9 @@ int main(int argc, char** argv) {
     return 1;
 #endif
   }
+#ifndef CHAOSLAB_HAS_CUDA
+  if (g_cuda) { printf("ERR|no_cuda\n"); return 2; }
+#endif
   if (coord_port == 0) { printf("ERR|no_coord\n"); return 2; }
   if (tcp_init().failed()) { printf("ERR|tcp_init\n"); return 2; }
   // Reconnect/re-register on coordinator loss so the worker survives coordinator
@@ -138,7 +146,10 @@ int main(int argc, char** argv) {
         case proto::MsgType::DISPATCH: handle_dispatch(payload, fd); break;
         case proto::MsgType::COMPLETE_ACK: printf("ACK|%s\n", payload.c_str()); fflush(stdout); break;
         case proto::MsgType::COMPLETE_REJECTED: printf("REJECTED|%s\n", payload.c_str()); fflush(stdout); break;
-        case proto::MsgType::REGISTERED: printf("REGISTERED|epoch=%s\n", payload.c_str()); fflush(stdout); break;
+        case proto::MsgType::REGISTERED:
+          attempts = 0;  // the bound is for one outage, not for the worker's life
+          printf("REGISTERED|epoch=%s\n", payload.c_str()); fflush(stdout);
+          break;
         case proto::MsgType::PING: proto::send_frame(fd, proto::MsgType::PONG, "pong"); break;
         case proto::MsgType::SHUTDOWN: tcp_close(fd); tcp_shutdown(); return 0;
         default: break;

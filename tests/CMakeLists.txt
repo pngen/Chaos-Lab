@@ -46,6 +46,8 @@ if(CHAOSLAB_BUILD_CLI AND CHAOSLAB_BUILD_TARGETS)
   add_executable(test_campaigns test_campaigns.cpp)
   target_link_libraries(test_campaigns PRIVATE chaoslab chaoslab_os)
   add_test(NAME test_campaigns COMMAND test_campaigns)
+  # Both write their evidence below the same directory.
+  set_tests_properties(test_multiprocess test_campaigns PROPERTIES RESOURCE_LOCK chaos_evidence)
   set_tests_properties(test_campaigns PROPERTIES
     ENVIRONMENT "CHAOSLAB_BIN=$<TARGET_FILE:chaos_cli>"
     WORKING_DIRECTORY $<TARGET_FILE_DIR:chaos_cli>)

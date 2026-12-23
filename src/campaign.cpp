@@ -94,7 +94,9 @@ bool ChaosCampaign::validate(std::string& error) const {
 
   // Every fault must target an owned target.
   for (auto& f : fault_schedule) {
-    for (auto& tid : f.targets) {
+    std::vector<TargetId> fault_targets = f.targets;
+    fault_targets.push_back(f.target);  // the primary target counts as well
+    for (auto& tid : fault_targets) {
       bool owned = std::any_of(targets.begin(), targets.end(), [&](const TargetSpec& t) { return t.id == tid; });
       if (!owned) {
         error = "fault targets non-owned target: " + tid.str();

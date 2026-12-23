@@ -49,10 +49,9 @@ ScenarioBuilder::ScenarioBuilder(std::uint64_t seed) : seed_(seed) {
 }
 
 ScenarioBuilder& ScenarioBuilder::seed(std::uint64_t s) {
-  // seed_ is captured const at construction for deterministic campaigns; but a
-  // to-be-built campaign can be re-seeded before build. Keep the campaign seed
-  // authoritative.
-  const_cast<std::uint64_t&>(seed_) = s;
+  // A to-be-built campaign can be re-seeded before build. Keep the campaign
+  // seed authoritative.
+  seed_ = s;
   s_.campaign.seed = s;
   return *this;
 }
@@ -205,35 +204,8 @@ ScenarioBuilder& ScenarioBuilder::replay(TargetId t) { add_step(ScenarioOp::REPL
 ScenarioBuilder& ScenarioBuilder::cleanup(TargetId t) { add_step(ScenarioOp::CLEANUP, t); return *this; }
 
 ScenarioBuilder& ScenarioBuilder::inject_fault(FaultCategory c, TargetId t) {
-  FaultScope scope = FaultScope::PROCESS;
-  switch (c) {
-    case FaultCategory::SOCKET_CLOSE: case FaultCategory::SOCKET_RESET:
-    case FaultCategory::SOCKET_HALF_CLOSE: case FaultCategory::CONNECTION_DROP:
-    case FaultCategory::FRAME_TRUNCATION: case FaultCategory::FRAME_CORRUPTION:
-    case FaultCategory::FRAME_DUPLICATION: case FaultCategory::FRAME_REORDER:
-    case FaultCategory::FRAME_DELAY: scope = FaultScope::CONNECTION; break;
-    case FaultCategory::STALE_EPOCH: case FaultCategory::STALE_BOOT:
-    case FaultCategory::STALE_ATTEMPT: case FaultCategory::STALE_GENERATION:
-    case FaultCategory::STALE_DISPATCH: scope = FaultScope::AUTHORITY; break;
-    case FaultCategory::DUPLICATE_MESSAGE: case FaultCategory::CONFLICTING_DUPLICATE:
-      scope = FaultScope::PROTOCOL; break;
-    case FaultCategory::PARTIAL_FILE_WRITE: case FaultCategory::PERSISTENCE_TRUNCATION:
-    case FaultCategory::PERSISTENCE_CORRUPTION: case FaultCategory::BAD_CHECKSUM:
-    case FaultCategory::BAD_VERSION: case FaultCategory::DISK_WRITE_FAILURE:
-      scope = FaultScope::PERSISTENCE; break;
-    case FaultCategory::HOST_MEMORY_PRESSURE: scope = FaultScope::HOST_MEMORY; break;
-    case FaultCategory::DEVICE_MEMORY_PRESSURE: scope = FaultScope::DEVICE_MEMORY; break;
-    case FaultCategory::RESOURCE_EXHAUSTION: scope = FaultScope::RESERVATION; break;
-    case FaultCategory::RESERVATION_EXHAUSTION: scope = FaultScope::RESERVATION; break;
-    case FaultCategory::CAPACITY_REDUCTION: scope = FaultScope::DEVICE; break;
-    case FaultCategory::CUDA_APPLICATION_FAILURE: case FaultCategory::CUDA_VERIFICATION_FAILURE:
-    case FaultCategory::CUDA_ALLOCATION_FAILURE: scope = FaultScope::ACCELERATOR; break;
-    case FaultCategory::COORDINATOR_DEATH: scope = FaultScope::COORDINATOR; break;
-    case FaultCategory::WORKER_DEATH: scope = FaultScope::WORKER; break;
-    default: scope = FaultScope::PROCESS; break;
-  }
   add_step(ScenarioOp::INJECT_FAULT, t, {{"category", fault_category_name(c)}});
-  add_fault(c, scope, t, {});
+  add_fault(c, fault_default_scope(c), t, {});
   return *this;
 }
 

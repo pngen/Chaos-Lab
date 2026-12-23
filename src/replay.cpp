@@ -45,16 +45,22 @@ ReplayReport compare_runs(const std::vector<EvidenceRecord>& a,
     }
   }
 
-  // Count injections and assertion outcomes by kind/status.
-  auto count_kind = [&](const std::vector<EvidenceRecord>& v, EvidenceKind k) {
-    std::size_t c = 0;
-    for (auto& ev : v) if (ev.kind == k) ++c;
-    return c;
+  // Injections and assertion outcomes, in order: the same number of different
+  // ones is not the same.
+  auto of_kind = [&](const std::vector<EvidenceRecord>& v, EvidenceKind k) {
+    std::vector<std::string> out;
+    for (auto& ev : v) {
+      if (ev.kind != k) continue;
+      EvidenceRecord content = ev;
+      content.seq = 0;  // where it stands in the stream does not matter
+      out.push_back(content.to_text());
+    }
+    return out;
   };
-  r.same_injections = count_kind(a, EvidenceKind::INJECTION) == count_kind(b, EvidenceKind::INJECTION);
-  if (!r.same_injections) r.differences.push_back("injection counts differ");
-  r.same_assertions = count_kind(a, EvidenceKind::ASSERTION) == count_kind(b, EvidenceKind::ASSERTION);
-  if (!r.same_assertions) r.differences.push_back("assertion counts differ");
+  r.same_injections = of_kind(a, EvidenceKind::INJECTION) == of_kind(b, EvidenceKind::INJECTION);
+  if (!r.same_injections) r.differences.push_back("injections differ");
+  r.same_assertions = of_kind(a, EvidenceKind::ASSERTION) == of_kind(b, EvidenceKind::ASSERTION);
+  if (!r.same_assertions) r.differences.push_back("assertion outcomes differ");
 
   // Terminal state: compare FINAL_RESULT fields.
   std::string term_a, term_b;
@@ -87,6 +93,16 @@ ReplayReport replay_evidence(const std::vector<EvidenceRecord>& records,
   if (!r.same_state_digest) {
     r.differences.push_back("recomputed digest differs: " + actual.hex() +
                             " vs expected " + expected_digest.hex());
+  }
+  // A run is only complete when every recorded assertion passed.
+  bool complete = false, failed_assertion = false;
+  for (auto& ev : records) {
+    if (ev.kind == EvidenceKind::FINAL_RESULT) complete = ev.field_or("phase", "") == "complete";
+    if (ev.kind == EvidenceKind::ASSERTION && ev.field_or("status", "") == "failed") failed_assertion = true;
+  }
+  if (complete && failed_assertion) {
+    r.same_terminal_state = false;
+    r.differences.push_back("the run is recorded as complete although an assertion failed");
   }
   return r;
 }

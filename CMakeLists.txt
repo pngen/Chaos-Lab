@@ -52,6 +52,7 @@ target_include_directories(chaoslab
     $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
     $<INSTALL_INTERFACE:${CMAKE_INSTALL_INCLUDEDIR}>
 )
+target_compile_features(chaoslab PUBLIC cxx_std_20)
 target_compile_definitions(chaoslab PUBLIC CHAOSLAB_VERSION="${PROJECT_VERSION}")
 set_target_properties(chaoslab PROPERTIES VERSION ${PROJECT_VERSION} SOVERSION ${CHAOSLAB_SOVERSION} POSITION_INDEPENDENT_CODE ON)
 
@@ -142,6 +143,10 @@ if(CHAOSLAB_BUILD_PACKAGE)
     NAMESPACE chaoslab::
     DESTINATION ${CMAKE_INSTALL_LIBDIR}/cmake/ChaosLab)
   include(CMakePackageConfigHelpers)
+  set(CHAOSLAB_PACKAGE_HAS_CUDA OFF)
+  if(TARGET chaoslab_cuda)
+    set(CHAOSLAB_PACKAGE_HAS_CUDA ON)
+  endif()
   configure_package_config_file(
     cmake/ChaosLabConfig.cmake.in
     ${CMAKE_CURRENT_BINARY_DIR}/ChaosLabConfig.cmake

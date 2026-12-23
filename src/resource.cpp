@@ -42,11 +42,13 @@ void HostAllocation::release() noexcept {
 }
 
 Status ResourceGovernor::try_allocate(std::size_t bytes, std::size_t& allocated) {
-  if (env_.max_host_allocation_bytes != 0 &&
-      allocated_ + bytes > env_.max_host_allocation_bytes) {
+  // A cap of 0 means validate-only: such a campaign allocates nothing.
+  allocated = 0;
+  if (allocated_ > env_.max_host_allocation_bytes ||
+      bytes > env_.max_host_allocation_bytes - allocated_) {
     return Status::error(StatusCode::resource_limit, "host allocation cap exceeded");
   }
-  if (bytes == 0) { allocated = 0; return Status::ok(); }
+  if (bytes == 0) return Status::ok();
   void* p = std::malloc(bytes);
   if (!p) return Status::error(StatusCode::resource_limit, "allocation failed");
   std::free(p);
@@ -60,7 +62,8 @@ void ResourceGovernor::account_free(std::size_t bytes) noexcept {
 }
 
 Status ResourceGovernor::reserve(std::uint64_t units) {
-  if (env_.max_host_allocation_bytes != 0 && reserved_ + units > env_.max_host_allocation_bytes) {
+  if (reserved_ > env_.max_host_allocation_bytes ||
+      units > env_.max_host_allocation_bytes - reserved_) {
     return Status::error(StatusCode::resource_limit, "reservation cap exceeded");
   }
   reserved_ += units;
@@ -129,7 +132,8 @@ Status apply_host_pressure(std::uint64_t target_bytes, std::uint64_t cap_bytes,
     }
     if (total + step > target_bytes) step = static_cast<std::size_t>(target_bytes - total);
     HostAllocation a;
-    if (a.allocate(step, cap_bytes).failed()) break;
+    // What was reached stays in `out`; the pressure asked for was not.
+    if (Status s = a.allocate(step, cap_bytes); s.failed()) return s;
     total += step;
     out.push_back(std::move(a));
     if (cap_bytes != 0 && total >= cap_bytes) break;

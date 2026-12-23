@@ -96,6 +96,12 @@ void FaultyTransport::stop() noexcept {
   bool was = running_.exchange(false);
   int fd = server_fd_.exchange(-1);
   if (fd >= 0) tcp_close(fd);
+  {
+    // A forwarder may be blocked sending to a peer that does not read.
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    tcp_interrupt(conn_client_);
+    tcp_interrupt(conn_target_);
+  }
   if (accept_thread_.joinable()) accept_thread_.join();
   (void)was;
 }
@@ -121,20 +127,20 @@ TransportStats FaultyTransport::stats() const noexcept {
 // Reads exactly n bytes. A receive timeout only means the connection is idle,
 // so reading goes on; it ends when the peer closes, on an error, when the
 // other direction aborted the connection, or when the proxy is stopping.
-bool FaultyTransport::read_exact(int fd, std::uint8_t* buf, std::size_t n,
-                                 const std::atomic<bool>& aborted) const {
+FaultyTransport::ReadResult FaultyTransport::read_exact(int fd, std::uint8_t* buf, std::size_t n,
+                                                        const std::atomic<bool>& aborted) const {
   std::size_t got = 0;
   while (got < n) {
-    if (aborted.load() || !running_.load()) return false;
+    if (aborted.load() || !running_.load()) return ReadResult::failed;
     std::size_t recvd = 0;
     if (tcp_recv_some(fd, buf + got, n - got, recvd).failed()) {
       if (tcp_last_recv_timed_out()) continue;
-      return false;
+      return ReadResult::failed;
     }
-    if (recvd == 0) return false;  // peer closed
+    if (recvd == 0) return ReadResult::closed;
     got += recvd;
   }
-  return true;
+  return ReadResult::complete;
 }
 
 void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
@@ -147,6 +153,14 @@ void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
   std::vector<std::uint8_t> pending;  // a frame held back by TF_REORDER
   std::uint8_t header[Frame::HEADER];
 
+  bool half_closed = false;  // TF_HALF_CLOSE: later frames of this direction are discarded
+
+  auto end_connection = [&] {
+    aborted.store(true);
+    // The other direction may be blocked sending to a peer that does not read.
+    tcp_interrupt(in_fd);
+    tcp_interrupt(out_fd);
+  };
   auto forward = [&](const std::vector<std::uint8_t>& data, int count) {
     for (int i = 0; i < count; ++i) {
       ++stats_.frames_forwarded;  // counted before the peer can see the frame
@@ -155,16 +169,25 @@ void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
     }
   };
 
+  ReadResult read = ReadResult::failed;
   while (true) {
-    if (!read_exact(in_fd, header, Frame::HEADER, aborted)) break;
+    read = read_exact(in_fd, header, Frame::HEADER, aborted);
+    if (read != ReadResult::complete) break;
 
     std::uint32_t mtype = 0;
     std::uint32_t payload_len = 0;
-    if (!Frame::decode_header(header, Frame::HEADER, mtype, payload_len)) break;
+    if (!Frame::decode_header(header, Frame::HEADER, mtype, payload_len) || payload_len > Frame::MAX_PAYLOAD) {
+      read = ReadResult::failed;
+      break;
+    }
     std::vector<std::uint8_t> bytes(Frame::HEADER + payload_len);
     std::memcpy(bytes.data(), header, Frame::HEADER);
-    if (payload_len > 0 && !read_exact(in_fd, &bytes[Frame::HEADER], payload_len, aborted)) break;
+    if (payload_len > 0) {
+      read = read_exact(in_fd, &bytes[Frame::HEADER], payload_len, aborted);
+      if (read != ReadResult::complete) break;
+    }
     ++seq;
+    if (half_closed) continue;
 
     const TransportFault* applied = nullptr;
     for (auto& tf : local_faults) {
@@ -220,8 +243,15 @@ void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
           std::this_thread::sleep_for(std::chrono::milliseconds(40));
           break;
         case TransportFaultKind::TF_HALF_CLOSE:
+          // Only this direction ends; answers still pass the other way.
+          if (!pending.empty()) forward(pending, 1);
+          pending.clear();
+          tcp_half_close(out_fd);
+          half_closed = true;
+          copies = 0;
+          break;
         case TransportFaultKind::TF_CLOSE:
-          aborted.store(true);
+          end_connection();
           return;
       }
     }
@@ -240,7 +270,13 @@ void FaultyTransport::forward_frames(int in_fd, int out_fd, Direction dir,
   }
   // A frame still held when the stream ends is delivered last, not dropped.
   if (!pending.empty()) forward(pending, 1);
-  aborted.store(true);
+  if (read == ReadResult::closed) {
+    // The peer has finished sending, not receiving: pass that on and leave the
+    // other direction open, so that answers under way still arrive.
+    tcp_half_close(out_fd);
+  } else {
+    end_connection();
+  }
 }
 
 void FaultyTransport::accept_loop() {
@@ -276,10 +312,20 @@ void FaultyTransport::run_connection(int client_fd, int target_fd) {
   stats_.delayed = 0;
   stats_.reordered = 0;
   std::atomic<bool> aborted{false};
+  {
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    conn_client_ = client_fd;
+    conn_target_ = target_fd;
+    if (!running_.load()) aborted.store(true);  // stop() came first
+  }
   std::thread c2s([&] { forward_frames(client_fd, target_fd, Direction::C2S, local_faults, aborted); });
   std::thread s2c([&] { forward_frames(target_fd, client_fd, Direction::S2C, local_faults, aborted); });
   c2s.join();
   s2c.join();
+  {
+    std::lock_guard<std::mutex> lk(conn_mu_);
+    conn_client_ = conn_target_ = -1;
+  }
   tcp_close(client_fd);
   tcp_close(target_fd);
 }

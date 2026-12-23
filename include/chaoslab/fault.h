@@ -87,6 +87,9 @@ const char* fault_scope_name(FaultScope s) noexcept;
 const char* severity_name(Severity s) noexcept;
 const char* timing_name(Timing t) noexcept;
 
+/// The scope a fault of this category belongs to when nothing else is stated.
+FaultScope fault_default_scope(FaultCategory c) noexcept;
+
 /// Parse a category from name (case-insensitive). Returns false on unknown.
 bool parse_fault_category(std::string_view s, FaultCategory& out) noexcept;
 bool parse_severity(std::string_view s, Severity& out) noexcept;

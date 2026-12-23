@@ -1,7 +1,9 @@
 #include "chaoslab/persistence.h"
 
+#include <algorithm>
 #include <array>
 #include <cstdio>
+#include <filesystem>
 #include <fstream>
 #include <string>
 #include <vector>
@@ -43,6 +45,7 @@ Status file_digest(const std::string& path, Digest256& out) {
     std::streamsize n = f.gcount();
     if (n > 0) h.update(buf.data(), static_cast<std::size_t>(n));
   }
+  if (f.bad()) return Status::error(StatusCode::io_error, "read failed: " + path);
   out = h.finish();
   return Status::ok();
 }
@@ -50,6 +53,9 @@ Status file_digest(const std::string& path, Digest256& out) {
 Status copy_file(const std::string& src, const std::string& dst) {
   std::ifstream in(src, std::ios::binary);
   if (!in) return Status::error(StatusCode::io_error, "cannot open source: " + src);
+  std::error_code same_ec;
+  if (std::filesystem::equivalent(src, dst, same_ec))  // opening dst would empty src
+    return Status::error(StatusCode::invalid_argument, "source and destination are the same file: " + src);
   std::ofstream out(dst, std::ios::binary | std::ios::trunc);
   if (!out) return Status::error(StatusCode::io_error, "cannot open dest: " + dst);
   std::vector<char> buf(64 * 1024);
@@ -58,6 +64,7 @@ Status copy_file(const std::string& src, const std::string& dst) {
     std::streamsize n = in.gcount();
     if (n > 0) out.write(buf.data(), n);
   }
+  if (in.bad()) return Status::error(StatusCode::io_error, "read failed: " + src);
   out.flush();
   return out.good() ? Status::ok() : Status::error(StatusCode::io_error, "write failed: " + dst);
 }
@@ -92,13 +99,18 @@ Status apply_mutation(const std::string& path, const PersistenceMutation& m) {
       std::uint64_t start = m.offset;
       std::uint64_t len = m.length ? m.length : 1;
       if (start >= size) return Status::error(StatusCode::io_error, "corrupt offset beyond EOF");
-      std::vector<char> buf(len < 64 ? len : 64);
-      f.seekg(static_cast<std::streamoff>(start));
-      f.read(buf.data(), static_cast<std::streamsize>(buf.size()));
-      std::streamsize got = f.gcount();
-      for (std::streamsize i = 0; i < got; ++i) buf[static_cast<std::size_t>(i)] ^= static_cast<char>(0xa5);
-      f.seekp(static_cast<std::streamoff>(start));
-      f.write(buf.data(), got);
+      if (len > size - start) len = size - start;
+      std::vector<char> buf(static_cast<std::size_t>(len < 65536 ? len : 65536));
+      for (std::uint64_t done = 0; done < len;) {
+        const auto n = static_cast<std::streamsize>(std::min<std::uint64_t>(buf.size(), len - done));
+        f.seekg(static_cast<std::streamoff>(start + done));
+        if (!f.read(buf.data(), n)) return Status::error(StatusCode::io_error, "corrupt read failed");
+        for (std::streamsize i = 0; i < n; ++i) buf[static_cast<std::size_t>(i)] ^= static_cast<char>(0xa5);
+        f.seekp(static_cast<std::streamoff>(start + done));
+        if (!f.write(buf.data(), n)) return Status::error(StatusCode::io_error, "corrupt write failed");
+        done += static_cast<std::uint64_t>(n);
+      }
+      f.flush();
       return f.good() ? Status::ok() : Status::error(StatusCode::io_error, "corrupt write failed");
     }
     case MutationKind::APPEND_GARBAGE: {
@@ -106,6 +118,7 @@ Status apply_mutation(const std::string& path, const PersistenceMutation& m) {
       f.seekp(0, std::ios::end);
       std::uint8_t g = 0x7f;
       for (std::uint64_t i = 0; i < n; ++i) { f.write(reinterpret_cast<char*>(&g), 1); ++g; }
+      f.flush();
       return f.good() ? Status::ok() : Status::error(StatusCode::io_error, "append failed");
     }
     case MutationKind::OVERWRITE_MAGIC: {
@@ -113,28 +126,37 @@ Status apply_mutation(const std::string& path, const PersistenceMutation& m) {
       std::uint8_t dead[4] = {0xde, 0xad, 0xbe, 0xef};
       f.seekp(0);
       f.write(reinterpret_cast<const char*>(dead), 4);
+      f.flush();
       return f.good() ? Status::ok() : Status::error(StatusCode::io_error, "magic write failed");
     }
     case MutationKind::OVERWRITE_VERSION: {
-      if (m.offset + 4 > size) return Status::error(StatusCode::io_error, "version offset beyond EOF");
+      if (size < 4 || m.offset > size - 4) return Status::error(StatusCode::io_error, "version offset beyond EOF");
       char zero[4] = {0, 0, 0, 0};
       f.seekp(static_cast<std::streamoff>(m.offset));
       f.write(zero, 4);
+      f.flush();
       return f.good() ? Status::ok() : Status::error(StatusCode::io_error, "version write failed");
     }
     case MutationKind::ZERO_RANGE: {
       if (m.offset >= size) return Status::error(StatusCode::io_error, "zero offset beyond EOF");
       std::uint64_t len = m.length; if (len == 0) len = 1;
-      if (m.offset + len > size) len = size - m.offset;
+      if (len > size - m.offset) len = size - m.offset;
       f.seekp(static_cast<std::streamoff>(m.offset));
       char z = 0;
       for (std::uint64_t i = 0; i < len; ++i) f.write(&z, 1);
+      f.flush();
       return f.good() ? Status::ok() : Status::error(StatusCode::io_error, "zero write failed");
     }
     case MutationKind::WRITE_PARTIAL_TEMP: {
-      // Present as truncate of the original (never rename) — the temp artifact
-      // is what the caller writes separately.
-      return Status::ok();
+      // A save that was interrupted: `path`.tmp holds the first `length` bytes
+      // (half of them when 0), and the file itself was never replaced.
+      std::uint64_t len = m.length ? m.length : size / 2;
+      if (len > size) len = size;
+      std::vector<char> part(static_cast<std::size_t>(len));
+      f.seekg(0);
+      if (len != 0 && !f.read(part.data(), static_cast<std::streamsize>(len)))
+        return Status::error(StatusCode::io_error, "read failed: " + path);
+      return write_partial_temp(path + ".tmp", reinterpret_cast<const std::uint8_t*>(part.data()), part.size());
     }
     case MutationKind::Last:
       return Status::error(StatusCode::invalid_argument, "unknown mutation");

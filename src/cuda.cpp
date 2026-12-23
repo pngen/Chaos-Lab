@@ -4,6 +4,8 @@
 #include <cuda_runtime.h>
 #endif
 
+#include <algorithm>
+#include <atomic>
 #include <cstdint>
 #include <vector>
 
@@ -30,6 +32,9 @@ Status cuda_query_device(DeviceInfo& out) {
   return Status::ok();
 }
 
+namespace { std::atomic<std::uint64_t> live_bytes{0}; }
+std::uint64_t cuda_live_bytes() noexcept { return live_bytes.load(); }
+
 DeviceBuffer::~DeviceBuffer() { release(); }
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept { ptr_ = other.ptr_; bytes_ = other.bytes_; other.ptr_ = nullptr; other.bytes_ = 0; }
 DeviceBuffer& DeviceBuffer::operator=(DeviceBuffer&& other) noexcept {
@@ -46,10 +51,11 @@ Status DeviceBuffer::allocate(std::size_t bytes, std::uint64_t max_bytes) {
   if (e != cudaSuccess)
     return Status::error(StatusCode::resource_limit, "cudaMalloc failed: " + std::string(cudaGetErrorString(e)));
   ptr_ = p; bytes_ = bytes;
+  live_bytes += bytes;
   return Status::ok();
 }
 void DeviceBuffer::release() noexcept {
-  if (ptr_) { cudaFree(ptr_); ptr_ = nullptr; bytes_ = 0; }
+  if (ptr_) { if (cudaFree(ptr_) == cudaSuccess) live_bytes -= bytes_; ptr_ = nullptr; bytes_ = 0; }
 }
 
 Status cuda_saxpy(std::size_t n, double a, const double* x, double* y) {
@@ -75,7 +81,13 @@ Status cuda_device_pressure(std::uint64_t target_bytes, std::uint64_t cap_bytes,
                             std::vector<DeviceBuffer>& out, std::uint64_t& total) {
   out.clear();
   total = 0;
-  // Respect a sensible internal cap so we never try to exhaust the whole GPU.
+  // Respect a sensible internal cap so we never try to exhaust the whole GPU:
+  // without a cap from the campaign, at most half of what is free now.
+  if (cap_bytes == 0) {
+    DeviceInfo info;
+    if (Status s = cuda_query_device(info); s.failed()) return s;
+    cap_bytes = std::max<std::uint64_t>(info.free_memory_bytes / 2, 1);
+  }
   constexpr std::uint64_t kChunk = 256ULL * 1024 * 1024;
   while (total < target_bytes) {
     std::uint64_t step = kChunk;
@@ -85,7 +97,8 @@ Status cuda_device_pressure(std::uint64_t target_bytes, std::uint64_t cap_bytes,
     }
     if (total + step > target_bytes) step = target_bytes - total;
     DeviceBuffer b;
-    if (b.allocate(static_cast<std::size_t>(step), cap_bytes).failed()) break;
+    // What was reached stays in `out`; the pressure asked for was not.
+    if (Status s = b.allocate(static_cast<std::size_t>(step), cap_bytes); s.failed()) return s;
     total += step;
     out.push_back(std::move(b));
     if (cap_bytes != 0 && total >= cap_bytes) break;
@@ -95,6 +108,7 @@ Status cuda_device_pressure(std::uint64_t target_bytes, std::uint64_t cap_bytes,
 
 #else // no CUDA
 
+std::uint64_t cuda_live_bytes() noexcept { return 0; }
 Status cuda_query_device(DeviceInfo& out) { out = DeviceInfo{}; return Status::ok(); }
 DeviceBuffer::~DeviceBuffer() {}
 DeviceBuffer::DeviceBuffer(DeviceBuffer&& other) noexcept { ptr_ = other.ptr_; bytes_ = other.bytes_; other.ptr_=nullptr; other.bytes_=0; }
